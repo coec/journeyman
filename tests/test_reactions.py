@@ -21,10 +21,7 @@ from tests.checks import assert_output_contains, assert_output_equal
 
 
 def test_reaction_input_regex_extracts_one_capture_group():
-    description = (
-        "Cisco IOS: Interface Tu25111(GRE Tunnel from LABRTR01 to "
-        "KARRTR03 over Gi0/0/0): Link down"
-    )
+    description = ("Cisco IOS: Interface Tu25111(GRE Tunnel from RTR01 to RTR03 over Gi0/0/0): Link down")
     assert _apply_mapping_pattern(
         description,
         r"Interface\s+([^(]+)",

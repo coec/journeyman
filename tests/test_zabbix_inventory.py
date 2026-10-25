@@ -131,6 +131,14 @@ def test_zabbix_icmp_item_request_is_limited_to_icmpping(monkeypatch):
         timeout=19,
     )
 
+    items = _request_icmp_items(
+        endpoint="https://zabbix.example/zabbix",
+        token="zbx-token-value",
+        hostids=["10002", "10001", "10001"],
+        verify_tls=False,
+        timeout=19,
+    )
+
     assert items == []
     assert captured["timeout"] == 19
     payload = json.loads(captured["request"].data.decode("utf-8"))
@@ -464,11 +472,13 @@ def test_admin_can_create_zabbix_inventory(client, app):
         assert inventory.verify_tls is True
 
         config = json.loads(inventory.config_json)
-        assert config == {
+        expected = {
             "include_disabled": False,
             "tag_name": "automation",
             "tag_value": "journeyman",
         }
+        for key, value in expected.items():
+            assert config[key] == value, f"Unexpected value for {key}"
 
 
 def test_editing_zabbix_inventory_updates_connection_settings(

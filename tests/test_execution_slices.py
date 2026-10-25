@@ -1008,3 +1008,39 @@ def test_reconcile_treats_eligible_zero_host_slice_as_successful_noop(app):
         assert reconcile_non_runnable_steps(job) is True
         assert step.status == "successful"
         assert step.exit_code == 0
+
+
+def test_reconcile_fails_empty_slice_step_and_finalizes_job(app):
+    from app.services.runner_slice_dispatch import reconcile_non_runnable_steps
+    with app.app_context():
+        job, step = _job_with_step("Empty target failure")
+        db.session.commit()
+        assert reconcile_non_runnable_steps(job) is True
+        db.session.commit()
+        assert step.status == "failed"
+        assert step.exit_code == 1
+        assert "no executable hosts" in step.stderr
+        assert job.status == "failed"
+        assert job.finished_at is not None
+        assert "No executable hosts" in job.message
+        assert reconcile_non_runnable_steps(job) is False
+
+
+def test_reconcile_preserves_empty_descendant_until_parent_finishes(app):
+    from app.services.runner_slice_dispatch import reconcile_non_runnable_steps
+    with app.app_context():
+        job, parent = _job_with_step("Wait for dynamic inventory")
+        parent.status = "running"
+        child = JobStep(
+            job=job, position=2, name="Dynamic target", playbook="site.yml",
+            job_repository_snapshot_id=parent.job_repository_snapshot_id,
+            status="pending", depends_on_json="[1]",
+        )
+        db.session.add(child)
+        db.session.commit()
+        assert reconcile_non_runnable_steps(job) is False
+        assert child.status == "pending"
+        parent.status = "successful"
+        assert reconcile_non_runnable_steps(job) is True
+        assert child.status == "failed"
+        assert job.status == "failed"

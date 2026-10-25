@@ -816,8 +816,6 @@ def package_launch_fields(package, *, runtime_values=None, inventory_hostvars=No
                 value=value,
                 visible=visible,
                 required=required,
-                choices_override=current_choices,
-                inventory_hostvars=inventory_hostvars,
             )
         )
 
@@ -988,16 +986,14 @@ def prepare_package_launch(
                             display_value
                         )
 
-        fields.append(
-            _field_for_template(
-                package_input,
-                value=value,
-                visible=visible,
-                required=required,
-                choices_override=current_choices,
-                inventory_hostvars=inventory_hostvars,
+            fields.append(
+                _field_for_template(
+                    package_input,
+                    value=value,
+                    visible=visible,
+                    required=required,
+                )
             )
-        )
 
     if errors:
         return (
@@ -1166,14 +1162,23 @@ def package_inventory_binding_fields(package, binding_names, *, runtime_values=N
         if visible and value is not None:
             values_by_variable[package_input.variable_name] = value
 
-        fields.append(
-            _field_for_template(
-                package_input,
-                value=value,
-                visible=visible,
-                required=required,
-            )
+        binding_name = (
+            package_input.inventory_binding_name
+            or package_input.variable_name
         )
+
+        if (
+            package_input.bind_to_inventory
+            and binding_name in binding_names
+        ):
+            fields.append(
+                _field_for_template(
+                    package_input,
+                    value=value,
+                    visible=visible,
+                    required=required,
+                )
+            )
 
     return fields
 

@@ -1,6 +1,7 @@
 """Dynamic inventory choice filtering and extraction regression tests."""
 
 from app.services.project_package_launch import _dynamic_choices_by_host
+from app.services.project_package_inputs import _validate_validation_rules
 
 
 SPEC = {

@@ -63,6 +63,30 @@ def reconcile_non_runnable_steps(job):
                 changed = True
                 continue
 
+            # Empty pending descendants are valid while a prerequisite may
+            # still populate/replan them. Once eligible, however, a step with
+            # no slices has nothing a runner can claim and must fail explicitly.
+            # Legacy non-sliced Jobs do not use execution slices at all.
+            if (
+                job.dispatch_target == "sliced"
+                and state == "eligible"
+                and not step.execution_slices
+            ):
+                snapshot = step.inventory_snapshot
+                inventory_name = snapshot.inventory_name if snapshot else "unknown"
+                message = (
+                    'Step {} ({}) has no executable hosts in inventory "{}" '
+                    'after applying host limit "{}". Check inventory selection '
+                    'and any preceding inventory refresh.'
+                ).format(step.position, step.name, inventory_name, step.limit or "<none>")
+                step.status = "failed"
+                step.exit_code = 1
+                step.finished_at = utcnow()
+                step.stderr = (step.stderr or "") + "\n" + message + "\n"
+                progress = True
+                changed = True
+                continue
+
             # Failed-host-only reruns preserve the original workflow but can
             # legitimately leave a step with no selected hosts.  Such slices
             # are materialised as already-successful zero-host slices.  Once
@@ -86,6 +110,19 @@ def reconcile_non_runnable_steps(job):
         if not progress:
             break
     if changed:
+        # A zero-slice failure has no completion callback to finalize the Job.
+        # Reconcile its dependants above, then use normal failure-branch rules.
+        if job.dispatch_target == "sliced":
+            from app.services.runner_slice_lifecycle import _finalize_job_if_complete
+            if _finalize_job_if_complete(job):
+                empty_steps = [
+                    str(step.position) for step in job.steps
+                    if step.status == "failed" and not step.execution_slices
+                ]
+                if empty_steps:
+                    job.message += " No executable hosts for step(s) {}.".format(
+                        ", ".join(empty_steps)
+                    )
         db.session.flush()
     return changed
 

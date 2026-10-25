@@ -347,7 +347,10 @@ def claim_next_local_slice():
             # is drained, while allowing unrelated local sliced work to be
             # considered.
             continue
-        reconcile_non_runnable_steps(job)
+        if reconcile_non_runnable_steps(job):
+            # Persist terminal no-host results even when there is no slice to
+            # claim and therefore no later execution/completion transaction.
+            db.session.commit()
         if update_job_oversight_state(job):
             db.session.commit()
             continue

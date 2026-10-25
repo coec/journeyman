@@ -559,6 +559,16 @@ def queue_project_execution(
                     planned_runner_loads.get(plan.required_runner_id, 0) + 1
                 )
 
+    # No step can start when the entire initial plan is empty. An upstream
+    # refresh cannot help unless some step has an executable target first.
+    if not any(step_slice_plans.values()):
+        raise ProjectExecutionQueueError(
+            "No executable hosts were selected for any Project step. "
+            "Check the effective inventories and host limits. A provisioning "
+            "initialization step must include localhost (or another execution "
+            "host) before it can populate downstream inventories."
+        )
+
     uses_midworkflow_refresh = any(
         step.refresh_inventory_after
         for step in project_steps
