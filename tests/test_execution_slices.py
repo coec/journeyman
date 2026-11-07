@@ -1044,3 +1044,56 @@ def test_reconcile_preserves_empty_descendant_until_parent_finishes(app):
         assert reconcile_non_runnable_steps(job) is True
         assert child.status == "failed"
         assert job.status == "failed"
+
+
+def test_repository_preparation_failure_finalizes_claimed_slice_and_job(app, client, monkeypatch):
+    """A failed artifact build must not strand the parent step/job as running."""
+    from app.services.runner_artifacts import RunnerArtifactError
+    import app.views.runners as runner_views
+
+    with app.app_context():
+        runner = _runner("artifact-runner", "artifact-runner.example.com")
+        job, step = _job_with_step("Artifact preparation failure")
+        execution_slice = JobStepExecutionSlice(
+            step=step,
+            position=1,
+            dispatch_target="remote",
+            required_runner_id=runner.id,
+            runner_name=runner.name,
+            runner_hostname=runner.hostname,
+            status="pending",
+        )
+        execution_slice.set_hosts(["host-a"])
+        execution_slice.set_required_capabilities(["ansible"])
+        db.session.add(execution_slice)
+        db.session.commit()
+        job_id, step_id, slice_id = job.id, step.id, execution_slice.id
+        runner_id = runner.id
+
+    monkeypatch.setattr(
+        runner_views,
+        "_authenticated_runner_request",
+        lambda: db.session.get(Runner, runner_id),
+    )
+
+    def fail_preparation(job):
+        raise RunnerArtifactError("role installation failed")
+
+    monkeypatch.setattr(runner_views, "prepare_job_repository_artifacts", fail_preparation)
+    response = client.post("/api/runners/jobs/claim")
+    assert response.status_code == 500
+    assert response.get_json()["error"] == "repository_artifact_preparation_failed"
+
+    with app.app_context():
+        from app.models import Job
+        job = db.session.get(Job, job_id)
+        step = db.session.get(JobStep, step_id)
+        execution_slice = db.session.get(JobStepExecutionSlice, slice_id)
+        assert execution_slice.status == "failed"
+        assert execution_slice.exit_code == 1
+        assert execution_slice.dispatch_token == ""
+        assert "role installation failed" in execution_slice.message
+        assert step.status == "failed"
+        assert step.exit_code == 1
+        assert job.status == "failed"
+        assert job.exit_code == 1

@@ -231,6 +231,37 @@ def fail_pending_remote_slice(execution_slice, message):
     return True
 
 
+
+def fail_assigned_remote_slice(execution_slice, message):
+    """Finish a claimed slice that failed before the runner received its manifest.
+
+    Repository artifact preparation happens after assignment but before the
+    runner can start the slice. The failure must aggregate the parent step
+    and job in the same transaction as the slice transition.
+    """
+    if (
+        execution_slice is None
+        or execution_slice.dispatch_target != "remote"
+        or execution_slice.status != "assigned"
+    ):
+        return False
+
+    now = utcnow()
+    execution_slice.status = "failed"
+    execution_slice.finished_at = now
+    execution_slice.exit_code = 1
+    execution_slice.message = str(message or "")[:4000]
+    execution_slice.dispatch_token = ""
+
+    step = execution_slice.step
+    job = step.job
+    _aggregate_step(step)
+    _reconcile_dependencies(job)
+    _finalize_job_if_complete(job)
+    db.session.commit()
+    return True
+
+
 def _complete_slice(execution_slice, payload, *, runner=None, local=False):
     requested_status = str(payload.get("status") or "").strip().lower()
     if requested_status not in FINAL_SLICE_STATUSES:

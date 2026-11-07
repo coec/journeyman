@@ -333,3 +333,119 @@ def recover_stale_running_remote_work(now=None, grace_seconds=STALE_RUNNING_GRAC
             )
 
     return {"jobs": stale_jobs, "slices": stale_slices}
+
+
+def reconcile_terminal_slice_parents(now=None, grace_seconds=STALE_RUNNING_GRACE_SECONDS):
+    """Repair stale parent states after all of their execution slices finish.
+
+    Unlike missing-runner recovery, this does not change any slice result.  It
+    only applies the normal step aggregation and workflow finalisation after a
+    grace period.  A successful step with post-step inventory refresh enabled
+    is deliberately excluded: its temporary running state may represent a
+    refresh/replan in progress rather than a lost completion update.
+    """
+    from app.services.runner_slice_lifecycle import (
+        FINAL_SLICE_STATUSES,
+        TERMINAL_STEP_STATUSES,
+        _aggregate_step,
+        _finalize_job_if_complete,
+        _reconcile_dependencies,
+    )
+
+    now = _as_utc(now or utcnow())
+    grace = timedelta(seconds=max(1, int(grace_seconds)))
+    recovered_jobs = []
+    recovered_steps = []
+
+    candidate_ids = [
+        item.id
+        for item in Job.query.filter(
+            Job.dispatch_target == "sliced",
+            Job.status.in_(("running", "cancelling")),
+        ).all()
+    ]
+    for job_id in candidate_ids:
+        # Serialise recovery attempts on PostgreSQL.  The state is re-read
+        # under the lock to avoid applying decisions based on stale ORM data.
+        job = (
+            Job.query.filter(Job.id == job_id)
+            .with_for_update(skip_locked=True)
+            .first()
+        )
+        if job is None or job.status not in {"running", "cancelling"}:
+            db.session.rollback()
+            continue
+
+        steps_to_aggregate = []
+        terminal_times = []
+        unsafe = False
+        has_slices = False
+        for step in job.steps:
+            slices = list(step.execution_slices)
+            if not slices:
+                continue
+            has_slices = True
+            if any(item.status not in FINAL_SLICE_STATUSES for item in slices):
+                # Do not interfere with partially executing steps, but completed
+                # independent steps may still need their parent reconciled.
+                continue
+            timestamps = [_as_utc(item.finished_at) for item in slices]
+            if any(value is None or now - value < grace for value in timestamps):
+                continue
+            terminal_times.extend(timestamps)
+            if step.status in TERMINAL_STEP_STATUSES:
+                continue
+            if step.refresh_inventory_after and all(
+                item.status == "successful" for item in slices
+            ):
+                unsafe = True
+                break
+            steps_to_aggregate.append(step)
+
+        if unsafe or not has_slices:
+            db.session.rollback()
+            continue
+
+        changed_step_ids = []
+        for step in steps_to_aggregate:
+            if _aggregate_step(step):
+                changed_step_ids.append(step.id)
+
+        if changed_step_ids:
+            _reconcile_dependencies(job)
+
+        # Finalisation is valid only when every step is terminal.  Avoid
+        # changing a job immediately after a completion callback: require a
+        # terminal slice older than the grace period as positive evidence.
+        changed_job = False
+        if terminal_times and all(
+            step.status in TERMINAL_STEP_STATUSES for step in job.steps
+        ):
+            changed_job = _finalize_job_if_complete(job)
+
+        if not changed_step_ids and not changed_job:
+            db.session.rollback()
+            continue
+
+        record_audit_event(
+            "runner.terminal_slice_parents_reconciled",
+            result=job.status,
+            object_type="job",
+            object_id=job.id,
+            object_name=job.project_name,
+            actor_username="system",
+            authenticated_via="scheduler",
+            details={
+                "job_id": job.id,
+                "step_ids": changed_step_ids,
+                "job_finalized": changed_job,
+                "grace_seconds": int(grace.total_seconds()),
+            },
+            commit=False,
+        )
+        db.session.commit()
+        recovered_steps.extend(changed_step_ids)
+        if changed_job:
+            recovered_jobs.append(job.id)
+
+    return {"jobs": recovered_jobs, "steps": recovered_steps}

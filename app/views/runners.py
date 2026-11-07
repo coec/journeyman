@@ -85,6 +85,7 @@ from app.services.runner_job_lifecycle import (
 from app.services.runner_slice_lifecycle import (
     assignment_matches as slice_assignment_matches,
     complete_remote_slice,
+    fail_assigned_remote_slice,
     remote_slice_control,
     start_remote_slice,
     update_remote_slice_output,
@@ -1007,12 +1008,10 @@ def runner_job_claim_api():
         try:
             repository_artifacts = prepare_job_repository_artifacts(job)
         except RunnerArtifactError as exc:
-            execution_slice.status = "failed"
-            execution_slice.exit_code = 1
-            execution_slice.finished_at = datetime.now(timezone.utc)
-            execution_slice.message = "Unable to prepare remote repository artefacts: {}".format(exc)
-            execution_slice.dispatch_token = ""
-            db.session.commit()
+            fail_assigned_remote_slice(
+                execution_slice,
+                "Unable to prepare remote repository artefacts: {}".format(exc),
+            )
             return jsonify({"error": "repository_artifact_preparation_failed"}), 500
 
         for artifact in repository_artifacts:

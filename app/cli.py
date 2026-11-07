@@ -122,7 +122,11 @@ def register_scheduler_cli_commands(app):
         """Run the Journeyman Project scheduler worker."""
         import signal
         import time
-        from app.services.runner_recovery import recover_lost_runner_jobs, recover_stale_running_remote_work
+        from app.services.runner_recovery import (
+            recover_lost_runner_jobs,
+            recover_stale_running_remote_work,
+            reconcile_terminal_slice_parents,
+        )
         from app.services.job_cancellation import recover_stale_cancelling_jobs
         from app.services.schedules import run_due_schedules
         from app.services.data_retention import purge_expired_protected_data
@@ -147,6 +151,13 @@ def register_scheduler_cli_commands(app):
             expire_fallback_activation_if_due()
             recovery = recover_lost_runner_jobs()
             stale_remote = recover_stale_running_remote_work()
+            terminal_parents = reconcile_terminal_slice_parents()
+            if terminal_parents["jobs"] or terminal_parents["steps"]:
+                click.echo(
+                    "Terminal slice reconciliation: jobs={}, steps={}".format(
+                        len(terminal_parents["jobs"]), len(terminal_parents["steps"])
+                    )
+                )
             stale_cancellations = recover_stale_cancelling_jobs()
             if stale_cancellations:
                 click.echo(
