@@ -376,5 +376,5 @@ Schedule, Signal Source, and Reactor resources.
 
 API bearer tokens are stored only as SHA-256 digests, have a maximum 12-month
 lifetime, and warn their owner during the final 30 days before hard expiry. They
-can be created with `scripts/journeyman-api-token create`. The v1 endpoint contract is documented in
+can be created with `scripts/journeyman-api-token create`. The implemented v1 endpoints and their authentication model are documented in
 [docs/API.md](docs/API.md).

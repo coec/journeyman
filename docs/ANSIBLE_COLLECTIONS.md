@@ -56,7 +56,7 @@ ansible-galaxy collection build
 This creates:
 
 ```text
-journeyman-configuration-1.0.0.tar.gz
+journeyman-configuration-1.1.0.tar.gz
 ```
 
 The collection version is taken from each collection's `galaxy.yml`.
@@ -78,7 +78,7 @@ Then install the configuration collection:
 
 ```text
 ansible-galaxy collection install \
-  journeyman-configuration-1.0.0.tar.gz
+  journeyman-configuration-1.1.0.tar.gz
 ```
 
 For an upgrade or a rebuild of the same development version, use `--force`:
@@ -89,7 +89,7 @@ ansible-galaxy collection install \
   --force
 
 ansible-galaxy collection install \
-  journeyman-configuration-1.0.0.tar.gz \
+  journeyman-configuration-1.1.0.tar.gz \
   --force
 ```
 
@@ -105,10 +105,10 @@ List the installed Journeyman collections:
 ansible-galaxy collection list | grep journeyman
 ```
 
-Expected versions for the Journeyman 1.0.0 release are:
+Versions declared by the collection metadata in this source tree are:
 
 ```text
-journeyman.configuration    1.0.0
+journeyman.configuration    1.1.0
 journeyman.operation        1.0.0
 ```
 

@@ -34,31 +34,38 @@ and groups remain available to Filtered and Composite Inventories.
 
 ## Zabbix provider backend
 
-Journeyman resolves Zabbix inventories through the upstream
-`community.zabbix.zabbix_inventory` Ansible inventory plugin rather than
-maintaining a separate Zabbix API implementation. The complete `zbx_*`
-hostvars emitted by the collection are retained.
+Journeyman uses its **own Zabbix JSON-RPC client** in
+`app/services/zabbix_inventory.py`, called by
+`app/services/inventory_resolver.py`. It does **not** delegate discovery to
+`community.zabbix.zabbix_inventory`, and the controller does not need the
+`community.zabbix` Ansible collection for this provider.
 
-Journeyman adds a small derived `zabbix` namespace for automation-friendly
-facts used by filtered inventories and Package inputs. In particular:
+Use a token-based URL / API credential (Bearer or Token authentication), or a
+legacy Zabbix token credential. The service calls the Zabbix API over HTTPS,
+authenticating with an HTTP Bearer token. A configured host-tag name and value
+are required for the host query.
 
-- `zabbix.icmp.reachable` exposes the current `icmpping` item state.
-- `zabbix.network_interfaces` reconstructs discovered `net.if.*` interface
-  facts and preserves interface `name` and `alias`, allowing a dependent
-  Package Choice input to present switch ports for the selected device.
-- `zabbix.selected_items` optionally exposes explicitly selected item keys,
-  including low-level-discovery (LLD) items and their latest values. This is
-  opt-in because retrieving many items can be expensive.
+The resolved inventory contains canonical host names from the Zabbix `host`
+field, an `ansible_host` host variable, a `zabbix` host-variable namespace,
+and groups derived from Zabbix host groups. It does not expose upstream
+plugin-specific `zbx_*` variables. The `zabbix` namespace includes:
 
-The provider requests host groups, monitoring interfaces, host inventory,
-tags, linked templates and item fields required for ICMP/interface enrichment.
-Raw values remain available under their upstream `zbx_*` names.
+- `zabbix.hostid`, `visible_name`, `enabled`, `description`, `inventory_mode`,
+  `monitored_by`, `proxyid` and `assigned_proxyid`;
+- `zabbix.interfaces`, `hostgroups`, `tags`, `tags_by_name`, `inventory` and
+  `templates`;
+- `zabbix.icmp` containing `configured`, `reachable`, latest item metadata,
+  and matching ICMP items. ICMP enrichment is requested using `icmpping` rather
+  than retrieving every item;
+- `zabbix.network_interfaces` for reconstructed discovered `net.if.*`
+  interface details;
+- optional `zabbix.selected_items` for configured item-key patterns and
+  low-level discovery (LLD) values. This is opt-in to limit API cost.
 
-The Ansible controller used for inventory refresh must have the
-`community.zabbix` collection installed and a supported Python version. The
-Zabbix API token is passed through an environment lookup and is not written to
-the temporary inventory source.
+Inventory refreshes and inspection use this canonical result, which is also
+available for Filtered and Composite Inventories and dynamic Package inputs.
+The upstream Zabbix host identity is retained even where an interface prefers
+an IP address; connection/interface details remain available in hostvars.
 
-For an end-to-end example of using selected Zabbix items to populate Package
-choices and display current values, see
+For an end-to-end example of selected items populating Package inputs, see
 [Dynamic Package inputs](DYNAMIC_PACKAGE_INPUTS.md).

@@ -38,7 +38,7 @@ cat VERSION
 grep -E '^(Name|Version|Release):' contrib/RPM/journeyman.spec
 ```
 
-Set `Version:` in `contrib/RPM/journeyman.spec` to the exact version in `VERSION`. Do not use an older version from example commands. For example, for Journeyman **2.0.0**, the spec must say `Version: 2.0.0`.
+Set `Version:` in `contrib/RPM/journeyman.spec` to the exact version in `VERSION`. Do not use an older version from example commands. For example, for Journeyman **2.1.0**, the spec must say `Version: 2.1.0`.
 
 ## 3. Create the source archive
 
@@ -59,7 +59,7 @@ Check the archive before building:
 tar -tzf "$HOME/rpmbuild/SOURCES/journeyman-${VERSION}.tar.gz" | head
 ```
 
-The paths should begin with `journeyman-<version>/` (for example, `journeyman-2.0.0/`). The source tree must include both existing Ansible collections at `ansible_collections/journeyman/configuration` and `ansible_collections/journeyman/operation`.
+The paths should begin with `journeyman-<version>/` (for example, `journeyman-2.1.0/`). The source tree must include both existing Ansible collections at `ansible_collections/journeyman/configuration` and `ansible_collections/journeyman/operation`.
 
 ## 4. Copy the spec and build
 
