@@ -2,9 +2,11 @@
 
 ## Release status
 
-The source tree currently declares **v2.1.0** in `VERSION`. The application
-reads that file at runtime (`app/version.py`). This file describes source-tree
-status, not a guarantee that a particular installation has been upgraded.
+Current: **v2.1.0** (source tree)
+
+The application reads `VERSION` at runtime (`app/version.py`). This file
+describes source-tree status, not a guarantee that a particular installation
+has been upgraded.
 
 ## Implemented in v2.1.0 source
 

@@ -122,7 +122,9 @@ def test_operator_tools_survive_roadmap_roll_forward():
     # the release-status structure coupled to the operator artefact checks.
     assert "## Release status" in roadmap
     assert "Current:" in roadmap
-    assert "Target:" in roadmap
+
+    # Future work need not have an assigned release target.
+    assert "## Future / not implemented by this roadmap" in roadmap
 
     assert (root / "scripts" / "journeyman-postgresql-upgrade").is_file()
     assert (root / "docs" / "POSTGRESQL_UPGRADE.md").is_file()
