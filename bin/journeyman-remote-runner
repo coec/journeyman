@@ -41,7 +41,7 @@ from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 LOGGER = logging.getLogger("journeyman-remote-runner")
-VERSION = "0.25"
+VERSION = "0.26"
 KEY_INFO = b"journeyman remote execution data v1"
 STOP = False
 
@@ -2631,12 +2631,24 @@ def run_process(
                 if STOP:
                     cancelled = True
                 else:
-                    _, control = request(
-                        "GET",
-                        api(control_url or "/api/runners/jobs/{}/control".format(job_id)),
-                        token=token,
-                    )
-                    cancelled = bool(control.get("cancel_requested"))
+                    try:
+                        _, control = request(
+                            "GET",
+                            api(
+                                control_url
+                                or "/api/runners/jobs/{}/control".format(job_id)
+                            ),
+                            token=token,
+                        )
+                        cancelled = bool(control.get("cancel_requested"))
+
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "Remote Job #%s: unable to poll execution control "
+                            "(%s). Execution will continue; retrying.",
+                            job_id,
+                            exc,
+                        )
 
                 stdout_file.flush()
                 stderr_file.flush()
@@ -3073,7 +3085,6 @@ def execute_job(manifest):
                 ),
                 workspace,
             )
-            return
         finally:
             if completion_path is not None:
                 shutil.rmtree(workspace, ignore_errors=True)
