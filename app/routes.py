@@ -992,7 +992,7 @@ def _inventory_form_from_request():
                 "static_content"
             )
             or ""
-        ).strip(),
+        ),
         "source_inventory_id": (
             source_inventory_id
         ),
@@ -1512,36 +1512,16 @@ def _validate_inventory_form(
     return errors
 
 def _validate_static_inventory_form(form_data):
-    """
-    Validate a static Ansible YAML inventory.
-    """
-
-    errors = []
-
-    content = form_data["static_content"]
-
-    if not content:
-        return [
-            "Static inventory YAML is required."
-        ]
+    """Validate a static Ansible YAML inventory."""
+    from app.services.static_inventory_validation import (
+        StaticInventoryValidationError, validate_static_inventory_yaml,
+    )
 
     try:
-        parsed = yaml.safe_load(content)
-
-    except yaml.YAMLError as exc:
-        return [
-            "Static inventory YAML is invalid: {}".format(
-                exc
-            )
-        ]
-
-    if not isinstance(parsed, dict):
-        errors.append(
-            "Static inventory YAML must contain "
-            "an inventory mapping."
-        )
-
-    return errors
+        validate_static_inventory_yaml(form_data["static_content"])
+    except StaticInventoryValidationError as exc:
+        return [str(exc)]
+    return []
 
 def _inventory_config_from_form(form_data):
     """

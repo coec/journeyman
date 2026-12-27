@@ -367,3 +367,13 @@ Revisit this threat model whenever Journeyman adds or materially changes:
 - file upload/download or artifacts;
 - backup/restore;
 - externally accessible integrations.
+
+### Unsaved static inventory YAML validation
+
+The static inventory editor may POST unsaved content to the authenticated
+Resource Admin validation endpoint. It uses the same bounded SafeLoader checks
+as create/edit and declarative API configuration. The endpoint does not invoke
+Ansible, resolve plugins, make network requests, or persist submitted inventory
+data. Diagnostics report locations without YAML source excerpts; CSRF protection
+and scalar request parameter checks remain in force. Validation is a syntax and
+mapping check, not an assurance that inventory values are safe for execution.

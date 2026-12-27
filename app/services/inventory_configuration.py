@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 import json
 
-import yaml
+from app.services.static_inventory_validation import (
+    StaticInventoryValidationError, validate_static_inventory_yaml,
+)
 
 from app import db
 from app.credential_types import CREDENTIAL_TYPE_SATELLITE, CREDENTIAL_TYPE_ZABBIX, CREDENTIAL_TYPE_URL
@@ -140,15 +142,11 @@ def _normalise(inventory, values):
         raise InventoryConfigurationError(str(exc)) from exc
 
     if inventory_type == "static":
-        content = str(values.get("content") or "").strip()
-        if not content:
-            raise InventoryConfigurationError("Static inventory YAML is required.")
+        content = values.get("content")
         try:
-            parsed = yaml.safe_load(content)
-        except yaml.YAMLError as exc:
-            raise InventoryConfigurationError(f"Static inventory YAML is invalid: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise InventoryConfigurationError("Static inventory YAML must contain an inventory mapping.")
+            validate_static_inventory_yaml(content)
+        except StaticInventoryValidationError as exc:
+            raise InventoryConfigurationError(str(exc)) from exc
         config = {"content": content}
 
     elif inventory_type == "satellite":

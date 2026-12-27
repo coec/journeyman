@@ -247,6 +247,24 @@ def inventory_host_variable_paths(inventory_id):
 
     return jsonify(observed_host_variable_paths(inventory_data))
 
+@bp.post("/inventories/validate-yaml")
+def inventory_validate_yaml():
+    """Validate unsaved static inventory text using the save-time checks."""
+    if not current_user_can_manage_resources():
+        abort(403)
+
+    from app.services.static_inventory_validation import (
+        StaticInventoryValidationError, validate_static_inventory_yaml,
+    )
+
+    try:
+        validate_static_inventory_yaml(request.form.get("static_content", ""))
+    except StaticInventoryValidationError as exc:
+        return jsonify(valid=False, error=str(exc), line=exc.line, column=exc.column), 422
+
+    return jsonify(valid=True)
+
+
 @bp.route(
     "/inventories/new",
     methods=["GET", "POST"],

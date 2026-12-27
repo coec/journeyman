@@ -27,9 +27,9 @@ def resolve_static_inventory(
     ``ansible-inventory --list`` JSON.
     """
 
-    content = str(content or "").strip()
+    content = str(content or "")
 
-    if not content:
+    if not content.strip():
         raise StaticInventoryError(
             "Static inventory content is empty."
         )
@@ -112,6 +112,24 @@ def resolve_static_inventory(
             raise StaticInventoryError(
                 "Static inventory produced no hostvars mapping."
             )
+
+        # Ansible omits variable-free hosts from _meta.hostvars, even
+        # though they are valid inventory members listed under their groups.
+        # Journeyman's canonical inventory consumers count, filter and route
+        # hosts via that mapping. Include every explicitly listed host without
+        # overwriting its variables or inventing an implicit localhost.
+        for group_name, group_data in inventory_data.items():
+            if group_name == "_meta" or not isinstance(group_data, dict):
+                continue
+            group_hosts = group_data.get("hosts", [])
+            if not isinstance(group_hosts, list) or any(
+                not isinstance(hostname, str) for hostname in group_hosts
+            ):
+                raise StaticInventoryError(
+                    "Static inventory produced an invalid group host list."
+                )
+            for hostname in group_hosts:
+                hostvars.setdefault(hostname, {})
 
         # Journeyman also accepts an explicit ``vars`` mapping beneath a
         # static-inventory host.  Native Ansible YAML inventory normally puts

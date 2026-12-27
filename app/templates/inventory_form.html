@@ -338,10 +338,19 @@
                 Inventory YAML
                 <textarea
                     name="static_content"
+                    id="static-inventory-yaml"
                     rows="22"
                     spellcheck="false"
                 >{{ form_data.static_content }}</textarea>
             </label>
+            {% if journeyman_can_manage_resources %}
+            <button type="button" class="button secondary" id="validate-inventory-yaml"
+                    data-url="{{ url_for('main.inventory_validate_yaml') }}">
+                Validate YAML
+            </button>
+            <p id="inventory-yaml-status" role="status" aria-live="polite" hidden></p>
+            <small>Checks YAML syntax and mapping structure without running Ansible or saving changes.</small>
+            {% endif %}
         </div>
 
         <div
@@ -841,6 +850,56 @@
 <script nonce="{{ csp_nonce }}">
 document.addEventListener("DOMContentLoaded", function () {
     "use strict";
+
+    const yamlEditor = document.getElementById("static-inventory-yaml");
+    const yamlValidate = document.getElementById("validate-inventory-yaml");
+    const yamlStatus = document.getElementById("inventory-yaml-status");
+
+    if (yamlEditor && yamlValidate && yamlStatus) {
+        let revision = 0;
+
+        yamlEditor.addEventListener("input", function () {
+            revision += 1;
+            yamlStatus.hidden = true;
+            yamlStatus.textContent = "";
+        });
+
+        yamlValidate.addEventListener("click", async function () {
+            const submittedRevision = revision;
+            yamlValidate.disabled = true;
+            yamlStatus.className = "help-text";
+            yamlStatus.textContent = "Validating YAML…";
+            yamlStatus.hidden = false;
+            const data = new URLSearchParams();
+            data.set("static_content", yamlEditor.value);
+            data.set("csrf_token", document.querySelector('meta[name="csrf-token"]').content);
+            try {
+                const response = await fetch(yamlValidate.dataset.url, {
+                    method: "POST",
+                    headers: {"Accept": "application/json"},
+                    body: data,
+                    credentials: "same-origin"
+                });
+                const payload = await response.json();
+                if (submittedRevision !== revision) return;
+                if (response.ok && payload.valid === true) {
+                    yamlStatus.className = "flash success";
+                    yamlStatus.textContent = "Valid YAML inventory mapping.";
+                } else if (response.status === 422 && payload.valid === false) {
+                    yamlStatus.className = "flash error";
+                    yamlStatus.textContent = payload.error;
+                } else {
+                    throw new Error("Validation request failed.");
+                }
+            } catch (error) {
+                if (submittedRevision !== revision) return;
+                yamlStatus.className = "flash error";
+                yamlStatus.textContent = "Unable to validate YAML. Please try again or reload the page.";
+            } finally {
+                yamlValidate.disabled = false;
+            }
+        });
+    }
 
     const typeSelect =
         document.getElementById("inventory-type");
