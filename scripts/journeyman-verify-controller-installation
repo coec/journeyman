@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+"""Fail closed before root executes controller code or its Python environment."""
+import argparse
+import os
+from pathlib import Path
+import stat
+import sys
+
+ROOT = Path("/opt/journeyman")
+CONFIG = Path("/etc/journeyman/journeyman.yml")
+# These are data directories, never Python import or privileged tool paths.
+RUNTIME_DIRECTORIES = frozenset({
+    ".ssh", ".ansible", ".cache", ".config", ".local", "environments", "instance",
+})
+
+
+class InstallationError(RuntimeError):
+    pass
+
+
+def verify_deployment(root=ROOT, *, staged=False, owner_uid=0, check_ancestors=True):
+    root = Path(root).absolute()
+
+    def is_runtime(path):
+        return any(path == root / name or root / name in path.parents
+                   for name in RUNTIME_DIRECTORIES)
+
+    def trusted(path, info):
+        if info.st_uid != owner_uid:
+            raise InstallationError(f"Not owned by root: {path}")
+        if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+            raise InstallationError(f"Group/other writable: {path}")
+
+    def check_chain(path, links=0):
+        # Check each component, including every intermediate symlink target;
+        # checking only the final realpath would miss mutable link chains.
+        path = Path(path)
+        if not path.is_absolute() or ".." in path.parts or links > 40:
+            raise InstallationError(f"Unsafe path or symlink chain: {path}")
+        if not check_ancestors and path.is_relative_to(root):
+            current = root
+            parts = path.relative_to(root).parts
+        else:
+            current = Path(path.anchor)
+            parts = path.parts[1:]
+        info = current.lstat()
+        trusted(current, info)
+        if not stat.S_ISDIR(info.st_mode):
+            raise InstallationError(f"Not a real directory: {current}")
+        for index, part in enumerate(parts):
+            current /= part
+            if is_runtime(current):
+                raise InstallationError(f"Privileged path enters runtime data: {current}")
+            info = current.lstat()
+            trusted(current, info)
+            if stat.S_ISLNK(info.st_mode):
+                target = Path(os.readlink(current))
+                if not target.is_absolute():
+                    target = current.parent / target
+                return check_chain(target.joinpath(*parts[index + 1:]), links + 1)
+            if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+                raise InstallationError(f"Not a directory: {current}")
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise InstallationError(f"Unsupported privileged path: {current}")
+        return info
+
+    # The top-level directory cannot itself be a symlink, even to trusted code.
+    if root.is_symlink() or not root.is_dir():
+        raise InstallationError(f"Expected a real controller directory: {root}")
+    check_chain(root)
+    def walk_error(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        directory = Path(directory)
+        for name in dirs + files:
+            path = directory / name
+            info = path.lstat()
+            if directory == root and name in RUNTIME_DIRECTORIES:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise InstallationError(f"Expected a real runtime directory: {path}")
+                dirs.remove(name)
+                continue
+            trusted(path, info)
+            if stat.S_ISLNK(info.st_mode):
+                target_info = check_chain(path)
+                if stat.S_ISDIR(target_info.st_mode):
+                    target = path.resolve(strict=True)
+                    if root not in target.parents or is_runtime(target):
+                        raise InstallationError(f"Directory link escapes checked application tree: {path}")
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise InstallationError(f"Unsupported application entry: {path}")
+
+    for relative in ("bin/journeyman-service-coordinator", "run.py",
+                     "journeyman_configuration.py", "journeyman_session_key.py",
+                     "requirements-postgresql.lock"):
+        if not stat.S_ISREG(check_chain(root / relative).st_mode):
+            raise InstallationError(f"Expected regular application file: {relative}")
+    if not staged or (root / "venv").exists():
+        if (root / "venv").is_symlink() or not (root / "venv").is_dir():
+            raise InstallationError("Application venv must be a real directory")
+        if not stat.S_ISREG(check_chain(root / "venv/bin/python3").st_mode):
+            raise InstallationError("Application Python must be a regular executable")
+    if not staged and check_ancestors:
+        if not stat.S_ISREG(check_chain(CONFIG).st_mode):
+            raise InstallationError("Controller configuration must be a regular file")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--staged", action="store_true",
+                        help="verify trusted source before creating the venv/config")
+    args = parser.parse_args()
+    try:
+        verify_deployment(staged=args.staged)
+    except (InstallationError, OSError, RuntimeError) as exc:
+        print(f"Journeyman installation refused: {exc}", file=sys.stderr)
+        return 1
+    print("Journeyman controller ownership and permissions verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

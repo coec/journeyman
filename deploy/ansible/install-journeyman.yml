@@ -111,6 +111,25 @@
         group: "{{ journeyman_group }}"
         create_home: false
 
+    # The verifier is copied from the trusted Ansible control-side release,
+    # never from the target application's potentially service-owned checkout.
+    - name: Install root-owned controller installation verifier
+      ansible.builtin.copy:
+        src: ../../scripts/journeyman-verify-controller-installation
+        dest: /usr/local/sbin/journeyman-verify-controller-installation
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Verify trusted staged code before running any application Python as root
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /usr/local/sbin/journeyman-verify-controller-installation
+          - --staged
+      changed_when: false
+
     - name: Check legacy Journeyman repository root
       ansible.builtin.stat:
         path: /var/lib/journeyman/repos
@@ -150,7 +169,7 @@
         group: "{{ item.group }}"
         mode: "{{ item.mode }}"
       loop:
-        - { path: /opt/journeyman, owner: journeyman, group: journeyman, mode: '0755' }
+        - { path: /opt/journeyman, owner: root, group: root, mode: '0755' }
         - { path: /etc/journeyman, owner: root, group: journeyman, mode: '0750' }
         - { path: /etc/journeyman/credential-keys, owner: journeyman, group: journeyman, mode: '0700' }
         - { path: /etc/journeyman/tls, owner: root, group: root, mode: '0750' }
@@ -164,6 +183,11 @@
         - { path: /var/spool/journeyman, owner: journeyman, group: journeyman, mode: '0750' }
         - { path: /var/spool/journeyman/signals, owner: journeyman, group: journeyman, mode: '0750' }
         - { path: /opt/journeyman/environments, owner: journeyman, group: journeyman, mode: '0750' }
+        - { path: /opt/journeyman/instance, owner: journeyman, group: journeyman, mode: '0750' }
+        - { path: /opt/journeyman/.ansible, owner: journeyman, group: journeyman, mode: '0700' }
+        - { path: /opt/journeyman/.cache, owner: journeyman, group: journeyman, mode: '0700' }
+        - { path: /opt/journeyman/.config, owner: journeyman, group: journeyman, mode: '0700' }
+        - { path: /opt/journeyman/.local, owner: journeyman, group: journeyman, mode: '0700' }
 
     - name: Find Journeyman executable helpers
       ansible.builtin.find:
@@ -175,8 +199,8 @@
     - name: Ensure Journeyman executable helpers are executable
       ansible.builtin.file:
         path: "{{ item.path }}"
-        owner: "{{ journeyman_user }}"
-        group: "{{ journeyman_group }}"
+        owner: root
+        group: root
         mode: '0755'
       loop: "{{ journeyman_bin_helpers.files }}"
       loop_control:
@@ -185,8 +209,8 @@
     - name: Ensure privileged web-settings helper is executable
       ansible.builtin.file:
         path: /opt/journeyman/scripts/journeyman-apply-web-settings
-        owner: "{{ journeyman_user }}"
-        group: "{{ journeyman_group }}"
+        owner: root
+        group: root
         mode: '0755'
 
     - name: Create Journeyman SSH configuration directory
@@ -206,21 +230,22 @@
         mode: '0600'
         modification_time: preserve
         access_time: preserve
+      become_user: "{{ journeyman_user }}"
 
     - name: Create canonical application virtual environment
       ansible.builtin.command:
         argv:
           - "{{ journeyman_python }}"
+          - -I
           - -m
           - venv
           - "{{ journeyman_venv }}"
         creates: "{{ journeyman_venv }}/bin/python3"
-      become_user: "{{ journeyman_user }}"
 
     - name: Install Journeyman administrative shell profile
       ansible.builtin.copy:
         dest: "{{ journeyman_root }}/.bashrc"
-        owner: "{{ journeyman_user }}"
+        owner: root
         group: "{{ journeyman_group }}"
         mode: '0640'
         content: |
@@ -235,16 +260,17 @@
       ansible.builtin.command:
         argv:
           - "{{ journeyman_venv }}/bin/python"
+          - -I
           - -m
           - pip
           - install
+          - --no-cache-dir
           - --timeout
           - "30"
           - --proxy
           - "{{ journeyman_pip_proxy }}"
           - -r
-          - /opt/journeyman/requirements-postgresql.txt
-      become_user: "{{ journeyman_user }}"
+          - /opt/journeyman/requirements-postgresql.lock
       register: journeyman_pip_install
       changed_when: >-
         'Successfully installed' in journeyman_pip_install.stdout or
@@ -255,19 +281,29 @@
       ansible.builtin.command:
         argv:
           - "{{ journeyman_venv }}/bin/python"
+          - -I
           - -m
           - pip
           - install
+          - --no-cache-dir
           - --timeout
           - "30"
           - -r
-          - /opt/journeyman/requirements-postgresql.txt
-      become_user: "{{ journeyman_user }}"
+          - /opt/journeyman/requirements-postgresql.lock
       register: journeyman_pip_install
       changed_when: >-
         'Successfully installed' in journeyman_pip_install.stdout or
         'Successfully installed' in journeyman_pip_install.stderr
       when: journeyman_pip_proxy | default('') | length == 0
+
+    - name: Verify installed application virtual environment and source
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /usr/local/sbin/journeyman-verify-controller-installation
+          - --staged
+      changed_when: false
 
     - name: Install privileged Nginx apply helper
       ansible.builtin.copy:
@@ -546,7 +582,7 @@
       ansible.builtin.shell: |
         set -euo pipefail
         umask 077
-        {{ journeyman_venv }}/bin/python - <<'PY'
+        {{ journeyman_venv }}/bin/python -I - <<'PY'
         from cryptography.fernet import Fernet
         from pathlib import Path
         path = Path('/etc/journeyman/credential.key')
@@ -602,11 +638,16 @@
         file_type: file
       register: journeyman_credential_keyring_files
 
-    - name: Repair credential storage keyring file ownership
-      ansible.builtin.file:
-        path: "{{ item.path }}"
-        owner: "{{ journeyman_user }}"
-        group: "{{ journeyman_group }}"
+    - name: Require existing credential storage files to belong to the service account
+      ansible.builtin.assert:
+        that:
+          - item.pw_name | default('') == journeyman_user
+          - item.gr_name | default('') == journeyman_group
+        fail_msg: >-
+          A credential keyring file has unexpected ownership.
+          Stop services, review the file and restore appropriate ownership
+          manually before retrying. The installer will not follow service-owned
+          paths while changing ownership as root.
       loop: "{{ journeyman_credential_keyring_files.files }}"
       loop_control:
         label: "{{ item.path }}"
@@ -685,6 +726,7 @@
       loop: "{{ journeyman_credential_private_keys.files }}"
       loop_control:
         label: "{{ item.path }}"
+      become_user: "{{ journeyman_user }}"
 
     - name: Protect active credential storage key pointer
       ansible.builtin.file:
@@ -692,6 +734,7 @@
         owner: "{{ journeyman_user }}"
         group: "{{ journeyman_group }}"
         mode: '0600'
+      become_user: "{{ journeyman_user }}"
 
     - name: Check Journeyman runner CA certificate
       ansible.builtin.stat:
@@ -864,6 +907,14 @@
         path: /opt/journeyman/bin/journeyman-service-coordinator
         mode: '0755'
 
+    - name: Verify complete controller installation before starting systemd
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /usr/local/sbin/journeyman-verify-controller-installation
+      changed_when: false
+
     - name: Enable and start Journeyman services
       ansible.builtin.systemd:
         name: "{{ item }}"
@@ -871,9 +922,6 @@
         state: started
       loop:
         - journeyman.service
-        - journeyman-runner.service
-        - journeyman-scheduler.service
-        - journeyman-environment-builder.service
 
     - name: Check whether fallback administrator already exists
       ansible.builtin.stat:

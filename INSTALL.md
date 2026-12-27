@@ -295,7 +295,7 @@ Journeyman service**:
 
 ```bash
 useradd -r -d /opt/journeyman -s /sbin/nologin journeyman
-install -d -o journeyman -g journeyman -m 0755 /opt/journeyman
+install -d -o root -g root -m 0755 /opt/journeyman
 
 mkdir -p \
   /etc/journeyman/tls \
@@ -304,7 +304,13 @@ mkdir -p \
   /var/lib/journeyman/runner-artifacts \
   /var/log/journeyman \
   /var/spool/journeyman/signals \
-  /opt/journeyman/environments
+  /opt/journeyman/environments \
+  /opt/journeyman/instance \
+  /opt/journeyman/.ansible \
+  /opt/journeyman/.cache \
+  /opt/journeyman/.config \
+  /opt/journeyman/.local \
+  /opt/journeyman/.ssh
 chown journeyman:journeyman \
   /var/lib/journeyman/repositories \
   /var/lib/journeyman/jobs \
@@ -312,7 +318,15 @@ chown journeyman:journeyman \
   /var/log/journeyman \
   /var/spool/journeyman \
   /var/spool/journeyman/signals \
-  /opt/journeyman/environments
+  /opt/journeyman/environments \
+  /opt/journeyman/instance \
+  /opt/journeyman/.ansible \
+  /opt/journeyman/.cache \
+  /opt/journeyman/.config \
+  /opt/journeyman/.local \
+  /opt/journeyman/.ssh
+chmod 0700 /opt/journeyman/{.ssh,.ansible,.cache,.config,.local}
+chmod 0750 /opt/journeyman/{environments,instance}
 
 chown root:root /etc/journeyman/tls
 chmod 0750 /etc/journeyman/tls
@@ -321,9 +335,24 @@ chmod 0750 /etc/journeyman/tls
 Journeyman validates important runtime directories at startup and fails closed when
 they are missing or not writable by the service account.
 
-Stage the Journeyman source tree beneath `/opt/journeyman` and make the application
-files readable by the service account. For a simple dedicated host, ownership by
-`journeyman:journeyman` is appropriate.
+Stage a **trusted, root-owned release** beneath `/opt/journeyman`. Application
+code, Git metadata, helpers and the application venv must be owned by root
+and must not be group- or world-writable. Only the named runtime data
+directories above are writable by the application. Never promote an existing
+service-account-writable checkout or venv to trusted code by merely changing
+ownership. See [controller ownership migration](docs/security/CONTROLLER_OWNERSHIP.md)
+for existing installations.
+
+Install the independent startup verifier from the trusted source:
+
+```bash
+install -o root -g root -m 0755 \
+  /opt/journeyman/scripts/journeyman-verify-controller-installation \
+  /usr/local/sbin/journeyman-verify-controller-installation
+/usr/bin/python3 -I /usr/local/sbin/journeyman-verify-controller-installation --staged
+```
+
+The verifier also runs before every privileged coordinator startup.
 
 ### 3. Application virtual environment
 
@@ -331,21 +360,19 @@ The canonical application environment is `/opt/journeyman/venv`. Main-server scr
 and systemd units use this stable path so a Python minor-version change does not
 require changing service paths.
 
-Run the Python/pip commands as the `journeyman` account:
+Build the application venv as **root**, from the trusted release:
 
 ```bash
-sudo -u journeyman -H /bin/bash
 cd /opt/journeyman
-python3.14 -m venv /opt/journeyman/venv
-/opt/journeyman/venv/bin/python -m pip install --upgrade pip
-/opt/journeyman/venv/bin/python -m pip install -r requirements-postgresql.lock
-exit
+python3.14 -I -m venv /opt/journeyman/venv
+/opt/journeyman/venv/bin/python -I -m pip install --no-cache-dir -r requirements-postgresql.lock
+/usr/bin/python3 -I /usr/local/sbin/journeyman-verify-controller-installation --staged
 ```
 
 Install the administrative shell profile for the dedicated `journeyman` account:
 
 ```bash
-install -o journeyman -g journeyman -m 0640 \
+install -o root -g journeyman -m 0640 \
   /opt/journeyman/deploy/journeyman.bashrc \
   /opt/journeyman/.bashrc
 ```
@@ -670,8 +697,8 @@ For SQLite development/evaluation installs, see [`INSTALL.SQLite.md`](INSTALL.SQ
 
 1. Back up the database and `/etc/journeyman/credential.key` separately.
 2. Stop the complete main-server application with `systemctl stop journeyman`.
-3. Update the source tree and install the current `journeyman.service` plus all child unit files, including `journeyman-web.service`.
-4. Install updated Python requirements into `/opt/journeyman/venv`.
+3. Stage trusted, root-owned application code and install the independent controller verifier plus the current `journeyman.service` and all child unit files. Follow the controller ownership migration if upgrading a service-account-owned installation.
+4. Rebuild or update the root-owned application venv from the production lockfile as root; never reuse a previously service-account-writable venv.
 5. Load `/etc/journeyman/journeyman.yml` and run `flask db upgrade`.
 6. Run `systemctl daemon-reload`, ensure only `journeyman.service` is enabled, then start it. The coordinator disables accidental child-unit enablement and prepares the managed session-signing key before the children start.
 7. Run operational checks/tests.

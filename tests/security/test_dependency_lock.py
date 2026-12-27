@@ -49,7 +49,7 @@ def test_production_install_docs_use_release_lock():
     install = (ROOT / "INSTALL.md").read_text(encoding="utf-8")
     postgresql = (ROOT / "INSTALL.PostgreSQL.md").read_text(encoding="utf-8")
 
-    assert "pip install -r requirements-postgresql.lock" in install
+    assert "-r requirements-postgresql.lock" in install
     assert "pip install -r requirements-postgresql.lock" in postgresql
     assert "pip install -r requirements-postgresql.txt" not in install
     assert "pip install -r requirements-postgresql.txt" not in postgresql

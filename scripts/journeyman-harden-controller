@@ -1,0 +1,442 @@
+#!/usr/bin/python3
+"""Migrate a running-release controller without rerunning the installer.
+
+Run only from a trusted control-side copy, as root, with a verified archive.
+No remote-runner configuration, database writes, or certificate changes.
+"""
+import argparse
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import pwd
+import grp
+
+ROOT = Path("/opt/journeyman")
+CONFIG = Path("/etc/journeyman/journeyman.yml")
+UNIT = Path("/etc/systemd/system/journeyman.service")
+VERIFIER = Path("/usr/local/sbin/journeyman-verify-controller-installation")
+PARENT = "journeyman.service"
+UNITS = (PARENT, "journeyman-web.service", "journeyman-scheduler.service",
+         "journeyman-runner.service", "journeyman-environment-builder.service")
+RUNTIME = (".ssh", ".ansible", ".cache", ".config", ".local", "environments", "instance")
+OPTOUT = set(RUNTIME) | {"venv", "venv314", "venv39", "venv-ansible-modern",
+                         ".git", ".controller-hardening-sha256", ".bashrc"}
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+def run(*args, capture=False, cwd="/", timeout=600):
+    # Never inherit a cwd within the old service-writable checkout.
+    return subprocess.run([str(arg) for arg in args], cwd=cwd, check=True,
+                          text=True, stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.STDOUT if capture else None, timeout=timeout)
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def trusted(path, *, directory=False):
+    """Require a non-symlink root-owned path and every ancestor."""
+    for element in (*reversed(path.parents), path):
+        info = element.lstat()
+        wanted = stat.S_ISDIR if element != path or directory else stat.S_ISREG
+        if not wanted(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise MigrationError(f"Unsafe root-controlled path: {element}")
+
+
+def extract_release(archive, destination):
+    """Accept only normal git-archive directories and regular files."""
+    seen = set()
+    with tarfile.open(archive, "r:*") as bundle:
+        for member in bundle:
+            relative = PurePosixPath(member.name)
+            if (relative.is_absolute() or ".." in relative.parts or not relative.parts
+                    or relative.parts[0] in OPTOUT or relative.parts[0].startswith("venv")
+                    or relative in seen or not (member.isdir() or member.isfile())):
+                raise MigrationError(f"Unexpected release archive entry: {member.name}")
+            seen.add(relative)
+            target = destination.joinpath(*relative.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True, mode=0o755)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                with bundle.extractfile(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                target.chmod(0o644 | (member.mode & 0o111))
+
+
+def verifier_module(release):
+    loader = importlib.machinery.SourceFileLoader(
+        "_trusted_install_verifier", str(release / "scripts/journeyman-verify-controller-installation"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def require_runtime_directories():
+    for name in RUNTIME:
+        path = ROOT / name
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise MigrationError(f"Runtime path is not a real directory: {path}")
+        if path.exists() and path.stat().st_uid != pwd.getpwnam("journeyman").pw_uid:
+            raise MigrationError(f"Unexpected runtime directory owner (review manually): {path}")
+        if path.exists() and os.path.ismount(path):
+            raise MigrationError(f"Runtime mount point requires a manual migration: {path}")
+
+
+def get_legacy_paths():
+    return sorted(str(path) for path in ROOT.glob("venv*") if path.name != "venv")
+
+
+def unit_check(legacy):
+    for name in UNITS:
+        result = run("/usr/bin/systemctl", "show", name, "-p", "FragmentPath",
+                     "-p", "DropInPaths", capture=True).stdout
+        values = dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+        if not values.get("FragmentPath"):
+            raise MigrationError(f"Missing controller service: {name}")
+        if name == PARENT and (values["FragmentPath"] != str(UNIT) or values.get("DropInPaths")):
+            raise MigrationError("Custom parent service path/drop-ins require manual review.")
+        content = run("/usr/bin/systemctl", "cat", name, capture=True).stdout
+        if any(path in content for path in legacy):
+            raise MigrationError(f"Legacy environment reference in {name}.")
+
+
+# Run in the independently built, trusted probe venv. No application import.
+DATABASE_PROBE = r"""
+import json, sys
+from pathlib import Path
+import yaml
+from sqlalchemy import create_engine, text
+from alembic.script import ScriptDirectory
+
+config_path, release, legacy_json = sys.argv[1:]
+legacy = [Path(value) for value in json.loads(legacy_json)]
+root = Path('/opt/journeyman')
+
+def unavailable_reference(value):
+    if not value:
+        return False
+    path = Path(str(value))
+    if not path.is_absolute():
+        return False
+    preserved = [root / 'venv', root / 'environments', root / 'instance',
+                 *(root / name for name in ('.ssh', '.ansible', '.cache', '.config', '.local'))]
+    for candidate in (path, path.resolve()):
+        if any(candidate == old or old in candidate.parents for old in legacy):
+            return True
+        if candidate == root or root in candidate.parents:
+            if not any(candidate == allowed or allowed in candidate.parents for allowed in preserved):
+                return True
+    return False
+
+try:
+    config = yaml.safe_load(Path(config_path).read_text())
+    uri = config['database']['uri']
+    if not uri.startswith(('postgresql+psycopg://', 'postgresql://')):
+        raise ValueError('Unsupported database type')
+    if uri.startswith('postgresql://'):
+        uri = uri.replace('postgresql://', 'postgresql+psycopg://', 1)
+    for section in ('paths', 'environments', 'web', 'security', 'authentication', 'execution'):
+        for key, value in (config.get(section) or {}).items():
+            if isinstance(value, str) and unavailable_reference(value):
+                sys.exit('Configured path would not survive migration: ' + section + '.' + key)
+    engine = create_engine(uri, connect_args={'connect_timeout': 10})
+    with engine.connect() as connection:
+        connection.execute(text('SET TRANSACTION READ ONLY'))
+        heads = set(ScriptDirectory(str(Path(release) / 'migrations')).get_heads())
+        current = set(connection.execute(text('SELECT version_num FROM alembic_version')).scalars())
+        if not heads or current != heads:
+            sys.exit('Database migration revision does not match the release; use a separate normal upgrade.')
+        blocked = []
+        for row in connection.execute(text(
+            'SELECT id, path, python_interpreter, ansible_config_path FROM environment'
+        )):
+            if any(unavailable_reference(value) for value in row[1:]):
+                blocked.append(str(row[0]))
+        if blocked:
+            sys.exit('Paths that would not survive migration referenced by environment IDs: ' + ', '.join(blocked))
+        checks = {
+            'jobs': "SELECT count(*) FROM job WHERE status IN ('queued','running','waiting_oversight','cancelling')",
+            'assigned/running slices': "SELECT count(*) FROM job_step_execution_slice WHERE status IN ('assigned','running')",
+            'environment builds': "SELECT count(*) FROM environment WHERE build_status IN ('queued','building')",
+            'runner environment syncs': "SELECT count(*) FROM runner_environment_sync WHERE status IN ('queued','building')",
+        }
+        counts = {name: connection.execute(text(query)).scalar_one() for name, query in checks.items()}
+        active = ', '.join(f'{name}: {count}' for name, count in counts.items() if count)
+        if active:
+            sys.exit('Drain work before migration: ' + active)
+    print('Read-only database checks passed: schema, environment references and active work.')
+except Exception as exc:
+    # Database errors can include credentials or sensitive connection parameters.
+    sys.exit('Read-only database preflight failed (' + type(exc).__name__ + '). Check connection/schema locally.')
+"""
+
+
+def database_check(python, release, legacy):
+    import json
+    result = subprocess.run([str(python), "-I", "-c", DATABASE_PROBE, str(CONFIG),
+                             str(release), json.dumps(legacy)], cwd="/", text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    if result.returncode:
+        raise MigrationError(result.stdout.strip())
+    print(result.stdout.strip(), flush=True)
+
+
+def check_runtime_links(legacy):
+    # A managed venv may contain a Python symlink to a legacy application venv.
+    for directory in (ROOT / "environments",):
+        if not directory.exists():
+            continue
+        for base, dirs, files in os.walk(directory, followlinks=False):
+            for name in dirs + files:
+                path = Path(base) / name
+                if path.is_symlink():
+                    target = path.resolve()
+                    if any(target == Path(old) or Path(old) in target.parents for old in legacy):
+                        raise MigrationError(f"Managed environment symlink references a legacy venv: {path}")
+
+
+def service_state(name):
+    return run("/usr/bin/systemctl", "show", name, "-p", "ActiveState", "--value",
+               capture=True).stdout.strip()
+
+
+def stop_services():
+    run("/usr/bin/systemctl", "stop", *UNITS)
+    if any(service_state(name) not in {"inactive", "failed"} for name in UNITS):
+        raise MigrationError("Not all controller units stopped.")
+
+
+def atomic_install(source, target, mode):
+    trusted(target.parent, directory=True)
+    if target.exists() or target.is_symlink():
+        trusted(target)
+    fd, path = tempfile.mkstemp(prefix=".journeyman-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+            shutil.copyfileobj(input_file, output)
+            os.fchmod(output.fileno(), mode)
+        os.replace(path, target)
+        if Path("/usr/sbin/restorecon").is_file():
+            run("/usr/sbin/restorecon", str(target))
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def install_runtime_dir(path, name):
+    uid = pwd.getpwnam("journeyman").pw_uid
+    gid = grp.getgrnam("journeyman").gr_gid
+    path.mkdir(mode=0o750 if name in {"environments", "instance"} else 0o700)
+    os.chown(path, uid, gid)
+
+
+def verify_health():
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for _ in range(60):
+        try:
+            with opener.open("http://127.0.0.1:5000/login", timeout=2) as response:
+                if response.status == 200 and all(service_state(unit) == "active" for unit in UNITS):
+                    return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(2)
+    raise MigrationError("Controller services or local login endpoint did not become healthy.")
+
+
+def restore_tree_before_start(old, backup, moved, swapped):
+    """Reverse the tree move without deleting either release."""
+    if swapped:
+        for name in reversed(moved):
+            (ROOT / name).rename(old / name)
+        ROOT.rename(backup / "failed-new-application")
+    if old.exists() and not ROOT.exists():
+        old.rename(ROOT)
+
+
+def migrate(args):
+    os.umask(0o022)
+    trusted(ROOT.parent, directory=True)
+    if ROOT.is_symlink() or not ROOT.is_dir() or os.path.ismount(ROOT):
+        raise MigrationError("Expected a real, non-mount /opt/journeyman directory.")
+    trusted(CONFIG)
+    trusted(UNIT)
+    trusted(VERIFIER.parent, directory=True)
+    if VERIFIER.exists() or VERIFIER.is_symlink():
+        trusted(VERIFIER)
+    if not Path(args.python).is_absolute():
+        raise MigrationError("System Python must be an absolute path.")
+    args.python = str(Path(args.python).resolve(strict=True))
+    trusted(Path(args.python))
+    if digest(args.archive) != args.sha256:
+        raise MigrationError("Release archive SHA256 mismatch.")
+    require_runtime_directories()
+    with tempfile.TemporaryDirectory(prefix=".journeyman-stage-", dir=ROOT.parent) as tmp:
+        workspace = Path(tmp)
+        release = workspace / "release"
+        release.mkdir()
+        extract_release(args.archive, release)
+        for required in ("scripts/journeyman-verify-controller-installation",
+                         "deploy/systemd/journeyman.service", "VERSION"):
+            if not (release / required).is_file():
+                raise MigrationError(f"Release is missing {required}; apply both security patches first.")
+        verifier = verifier_module(release)
+        verifier.verify_deployment(root=release, staged=True)
+        old_version = ROOT / "VERSION"
+        old_version_info = old_version.lstat()
+        if not stat.S_ISREG(old_version_info.st_mode) or old_version_info.st_size > 1024:
+            raise MigrationError("Existing VERSION is not a small regular file.")
+        if old_version.read_text().strip() != (release / "VERSION").read_text().strip():
+            raise MigrationError("This is a same-version hardening migration, not a version upgrade.")
+        new_unit = release / "deploy/systemd/journeyman.service"
+        new_verifier = release / "scripts/journeyman-verify-controller-installation"
+        if ("ExecStartPre=/usr/bin/python3 -I " + str(VERIFIER)) not in new_unit.read_text():
+            raise MigrationError("Release lacks the controller security patch.")
+        legacy = get_legacy_paths()
+        unit_check(legacy)
+        marker = ROOT / ".controller-hardening-sha256"
+        if marker.is_file() and not marker.is_symlink():
+            try:
+                verifier.verify_deployment()
+                if (marker.read_text().strip() == args.sha256
+                        and UNIT.read_bytes() == new_unit.read_bytes()
+                        and VERIFIER.read_bytes() == new_verifier.read_bytes()
+                        and all(service_state(unit) == "active" for unit in UNITS)):
+                    print("Controller already hardened for this release; no changes.")
+                    return
+            except (OSError, RuntimeError):
+                pass
+        check_runtime_links(legacy)
+        probe = workspace / "probe"
+        wheels = workspace / "wheels"
+        run(args.python, "-I", "-m", "venv", probe)
+        pip = probe / "bin/python"
+        lock = release / "requirements-postgresql.lock"
+        # Build/download before downtime; use the same wheels for the canonical venv.
+        run(pip, "-I", "-m", "pip", "wheel", "--no-cache-dir", "--wheel-dir", wheels,
+            "-r", lock, timeout=1800)
+        def install_packages(python, requirements):
+            run(python, "-I", "-m", "pip", "install", "--no-index", "--find-links", wheels,
+                "--no-cache-dir", "-r", requirements, timeout=900)
+            run(python, "-I", "-m", "pip", "check")
+        install_packages(pip, lock)
+        database_check(pip, release, legacy)
+        print("Preflight passed. Legacy venvs will remain in the protected backup.", flush=True)
+        if not args.apply:
+            print("Preflight only: no service or persistent application changes.")
+            return
+        backup = Path(tempfile.mkdtemp(prefix="journeyman-rollback-", dir=ROOT.parent))
+        old = backup / "application"
+        old_unit = backup / "journeyman.service"
+        old_verifier = backup / "verifier"
+        shutil.copyfile(UNIT, old_unit)
+        if VERIFIER.exists():
+            shutil.copyfile(VERIFIER, old_verifier)
+        moved = []
+        swapped = False
+        start_attempted = False
+        print(f"Protected rollback directory: {backup}", flush=True)
+        try:
+            stop_services()
+            # Check again after the controller has stopped, before changing the tree.
+            database_check(pip, release, legacy)
+            require_runtime_directories()
+            ROOT.rename(old)
+            release.rename(ROOT)
+            swapped = True
+            # Relabel only the newly staged code, before moving runtime data.
+            if Path("/usr/sbin/restorecon").is_file():
+                run("/usr/sbin/restorecon", "-R", str(ROOT))
+            for name in RUNTIME:
+                source = old / name
+                target = ROOT / name
+                if source.is_symlink():
+                    raise MigrationError(f"Runtime directory changed to a symlink: {name}")
+                if source.exists():
+                    if not source.is_dir():
+                        raise MigrationError(f"Runtime directory is not a directory: {name}")
+                    source.rename(target)
+                    moved.append(name)
+                else:
+                    install_runtime_dir(target, name)
+            # Restore only the reviewed release shell profile, never the old one.
+            shutil.copyfile(ROOT / "deploy/journeyman.bashrc", ROOT / ".bashrc")
+            (ROOT / ".bashrc").chmod(0o644)
+            run(args.python, "-I", "-m", "venv", ROOT / "venv")
+            install_packages(ROOT / "venv/bin/python", ROOT / "requirements-postgresql.lock")
+            if Path("/usr/sbin/restorecon").is_file():
+                run("/usr/sbin/restorecon", "-R", str(ROOT / "venv"))
+            (ROOT / ".controller-hardening-sha256").write_text(args.sha256 + "\n")
+            verifier.verify_deployment()
+            atomic_install(ROOT / "scripts/journeyman-verify-controller-installation", VERIFIER, 0o755)
+            atomic_install(ROOT / "deploy/systemd/journeyman.service", UNIT, 0o644)
+            run("/usr/bin/python3", "-I", VERIFIER)
+            run("/usr/bin/systemctl", "daemon-reload")
+            start_attempted = True
+            run("/usr/bin/systemctl", "start", PARENT)
+            verify_health()
+            print(f"CONTROLLER_HARDENING_CHANGED: healthy; rollback retained at {backup}")
+        except BaseException:
+            if not start_attempted:
+                # No new app has run. Restore paths, but never auto-start the old root code.
+                restore_tree_before_start(old, backup, moved, swapped)
+                atomic_install(old_unit, UNIT, 0o644)
+                if old_verifier.exists():
+                    atomic_install(old_verifier, VERIFIER, 0o755)
+                elif VERIFIER.exists():
+                    VERIFIER.unlink()
+                run("/usr/bin/systemctl", "daemon-reload")
+                print(f"Original installation restored; services left stopped. Review {backup}.", file=sys.stderr)
+            else:
+                # After start, jobs or writes may have occurred. No blind rollback.
+                print(f"Startup/health verification failed. Review current services and {backup}; "
+                      "automatic rollback after startup is deliberately disabled.", file=sys.stderr)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--python", default="/usr/bin/python3.14")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--apply", action="store_true")
+    action.add_argument("--preflight", action="store_true")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error("Run as root.")
+    try:
+        trusted(Path("/run"), directory=True)
+        fd = os.open("/run/journeyman-controller-hardening.lock",
+                     os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            migrate(args)
+    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        print(f"Journeyman hardening failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

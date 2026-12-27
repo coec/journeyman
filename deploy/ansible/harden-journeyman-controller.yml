@@ -1,0 +1,75 @@
+---
+# Run from a trusted checkout OUTSIDE /opt/journeyman.
+# The default is preflight only; explicitly opt in to controller downtime.
+- name: Harden an existing Journeyman controller
+  hosts: journeyman_servers
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+
+  vars:
+    journeyman_hardening_apply: false
+    journeyman_hardening_drained: false
+    journeyman_python: /usr/bin/python3.14
+
+  tasks:
+    - name: Require a reviewed release archive and its SHA256
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - journeyman_release_archive is defined
+          - journeyman_release_sha256 is defined
+          - journeyman_release_sha256 is match('^[a-fA-F0-9]{64}$')
+          - not (journeyman_hardening_apply | bool) or (journeyman_hardening_drained | bool)
+        fail_msg: >-
+          Supply a trusted release tar archive and SHA256. The default runs
+          preflight only (not Ansible --check). To apply, drain jobs, pause
+          new launches and schedules, then explicitly set both hardening
+          flags true. Keep the control checkout/archive outside /opt/journeyman.
+
+    - name: Prepare isolated root staging directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: journeyman-hardening-
+      register: hardening_tmp
+
+    - name: Stage and run the controller upgrade
+      block:
+        - name: Copy trusted release and migration helper
+          ansible.builtin.copy:
+            src: "{{ item.src }}"
+            dest: "{{ hardening_tmp.path }}/{{ item.dest }}"
+            owner: root
+            group: root
+            mode: '0600'
+          loop:
+            - { src: "{{ journeyman_release_archive }}", dest: release.tar }
+            - { src: ../../scripts/journeyman-harden-controller, dest: migrate.py }
+
+        - name: Preflight or apply the controller privilege boundary
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - "{{ hardening_tmp.path }}/migrate.py"
+              - --archive
+              - "{{ hardening_tmp.path }}/release.tar"
+              - --sha256
+              - "{{ journeyman_release_sha256 | lower }}"
+              - --python
+              - "{{ journeyman_python }}"
+              - "{{ '--apply' if (journeyman_hardening_apply | bool) else '--preflight' }}"
+          environment: "{{ {'HTTPS_PROXY': journeyman_pip_proxy, 'HTTP_PROXY': journeyman_pip_proxy} if (journeyman_pip_proxy | default('') | length > 0) else {} }}"
+          register: hardening_result
+          changed_when: "'CONTROLLER_HARDENING_CHANGED' in hardening_result.stdout"
+
+        - name: Report controller upgrade result
+          ansible.builtin.debug:
+            var: hardening_result.stdout_lines
+
+      always:
+        - name: Remove uploaded release staging files
+          ansible.builtin.file:
+            path: "{{ hardening_tmp.path }}"
+            state: absent

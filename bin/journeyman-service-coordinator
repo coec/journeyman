@@ -5,15 +5,20 @@ import argparse
 import os
 import subprocess
 import sys
+from pathlib import Path
+import stat
 
 # RPM may normalise the shebang to /usr/bin/python3. Select the application
 # virtual environment before importing Flask or other runtime dependencies.
+# The systemd unit runs Python isolated (-I); only the checked application
+# directories are explicitly added for the coordinator's own imports.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _journeyman_app_bootstrap import ensure_application_venv
 
 ensure_application_venv()
-from pathlib import Path
 
-ROOT = Path(os.environ.get('JOURNEYMAN_ROOT', '/opt/journeyman'))
+ROOT = (Path('/opt/journeyman') if os.geteuid() == 0
+        else Path(os.environ.get('JOURNEYMAN_ROOT', '/opt/journeyman')))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -24,6 +29,8 @@ from journeyman_session_key import (
     prepare_session_signing_key,
     rotate_session_signing_key,
     session_signing_key_status,
+    session_key_file,
+    session_key_metadata_file,
 )
 
 CHILD_UNITS = (
@@ -82,6 +89,27 @@ def print_key_status(status):
         print('  Status: {}'.format('OVERDUE' if status['overdue'] else 'healthy'))
 
 
+def verify_root_key_paths():
+    """Root must never create/replace key or lock files in writable trees."""
+    if os.geteuid() != 0:
+        return
+    key = session_key_file()
+    paths = (key, session_key_metadata_file(), Path(str(key) + '.lock'))
+    for path in paths:
+        if not path.is_absolute() or '..' in path.parts:
+            raise RuntimeError(f"Session key path must be absolute and canonical: {path}")
+        for parent in reversed(path.parents):
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError(f"Unsafe session key directory: {parent}")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError(f"Unsafe session key file: {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog='journeyman-service-coordinator')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -89,6 +117,7 @@ def main():
     sub.add_parser('rotate-session-key', help='Rotate the session key and SIGHUP active child services.')
     sub.add_parser('status', help='Report session-key and child-unit state.')
     args = parser.parse_args()
+    verify_root_key_paths()
 
     if args.command == 'prepare':
         enforce_child_units_disabled()

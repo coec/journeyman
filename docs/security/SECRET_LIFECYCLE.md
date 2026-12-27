@@ -35,10 +35,12 @@ uptime is less than five minutes, the current key is at least seven days old,
 and the current boot ID has not already performed a rotation. This avoids key
 churn during ordinary service restarts or repeated reboots.
 
-A server administrator can perform an explicit runtime rotation with:
+A server administrator can perform an explicit runtime rotation as root,
+checking the protected installation before executing application Python:
 
-```text
-/opt/journeyman/bin/journeyman-service-coordinator rotate-session-key
+```bash
+/usr/bin/python3 -I /usr/local/sbin/journeyman-verify-controller-installation && \
+  /opt/journeyman/venv/bin/python3 -I /opt/journeyman/bin/journeyman-service-coordinator rotate-session-key
 ```
 
 The coordinator atomically replaces the key and sends SIGHUP to each active

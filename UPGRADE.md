@@ -121,9 +121,7 @@ Stop components that can create or modify Jobs during the upgrade.
 Typical units are:
 
 ```bash
-systemctl stop journeyman-scheduler
-systemctl stop journeyman-runner
-systemctl stop journeyman-web
+systemctl stop journeyman.service
 ```
 
 Confirm the locally installed unit names:
@@ -137,6 +135,12 @@ Remote runners do not normally need to be stopped. They should tolerate temporar
 ## 5. Install the new application code
 
 The preferred upgrade method is to rerun the supplied Journeyman deployment playbook using the **existing inventory and host variables**.
+
+The controller code and application venv must now be root-owned and not
+group/world-writable. **For a prior service-account-owned installation, follow
+[the controller ownership migration](docs/security/CONTROLLER_OWNERSHIP.md)
+before running the installer.** The installer refuses an unsafe tree rather
+than changing its ownership and trusting potentially modified executable code.
 
 The installer now always uses `/opt/journeyman/venv`. Remove previous
 noncanonical `journeyman_venv` settings from inventory/host vars.
@@ -162,8 +166,8 @@ Restore only installation-specific files that are deliberately stored inside the
 
 Do **not** copy the old Python virtual environment over the new release. Prefer allowing the deployment playbook to recreate or update it.
 
-Configure `journeyman_venv` to the desired path and allow the deployment
-playbook to create or update that environment.
+Use the canonical application venv path; the deployment playbook creates or
+updates it as root.
 
 ## 6. Update Python dependencies
 
@@ -171,10 +175,9 @@ If the deployment playbook does not do this automatically:
 
 ```bash
 cd /opt/journeyman
-source "${JOURNEYMAN_VENV}/bin/activate"
-
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+# As root, after verifying trusted staged code:
+/usr/bin/python3 -I /usr/local/sbin/journeyman-verify-controller-installation --staged
+/opt/journeyman/venv/bin/python -I -m pip install --no-cache-dir -r requirements-postgresql.lock
 ```
 
 Use the dependency mechanism supplied by the release. Do not arbitrarily upgrade packages beyond the versions supported by Journeyman.

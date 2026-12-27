@@ -9,7 +9,8 @@ Before=journeyman-web.service journeyman-scheduler.service journeyman-runner.ser
 Type=oneshot
 WorkingDirectory=/opt/journeyman
 Environment=JOURNEYMAN_CONFIG=/etc/journeyman/journeyman.yml
-ExecStart=/opt/journeyman/venv/bin/python3 /opt/journeyman/bin/journeyman-service-coordinator prepare
+ExecStartPre=/usr/bin/python3 -I /usr/local/sbin/journeyman-verify-controller-installation
+ExecStart=/opt/journeyman/venv/bin/python3 -I /opt/journeyman/bin/journeyman-service-coordinator prepare
 RemainAfterExit=yes
 
 [Install]
